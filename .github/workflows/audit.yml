@@ -6,7 +6,8 @@ on:
   pull_request:
     branches: [ "main" ]
   schedule:
-    - cron: "0 3 * * *"
+    - cron: "17 19 * * *"
+  workflow_dispatch:
 
 jobs:
   audit:
@@ -19,8 +20,178 @@ jobs:
         with:
           go-version: stable
 
+      - name: Check that go.mod and go.sum are tidy
+        run: go mod tidy -diff
+
       - name: Check dependencies against the Go vulnerability database
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: |
+          report="$RUNNER_TEMP/audit.json"
+          go run golang.org/x/vuln/cmd/govulncheck@latest -json ./... > "$report"
+
+          # govulncheck exits 0 in JSON mode even with findings. Validate every
+          # frame so a malformed report cannot pass as clean, then keep only
+          # reachable findings (those with a function in the first trace frame).
+          if ! findings=$(jq -ces '
+            def valid_frame:
+              type == "object" and ({module: "", version: "", package: "", function: ""} + .
+                | all(.module, .version, .package, .function; type == "string")
+                and (.function == "" or .package != "")
+                and (.module != "" or (.package == "" and .version == "")));
+            select(.[0].config | .protocol_version == "v1.0.0" and .scan_mode == "source" and .scan_level == "symbol")
+            | select(all(.[]; length == 1 and (keys[0] | IN("config", "progress", "SBOM", "osv", "finding"))))
+            | select(any(.[]; .SBOM.roots | type == "array" and length > 0))
+            | INDEX(.[] | select(has("osv")) | .osv; .id) as $entries
+            | map(select(has("finding")) | .finding)
+            | select(all(.[];
+                (.osv | test("\\AGO-[0-9]{4}-[0-9]{4}\\z")) and (.trace | type == "array" and length > 0)
+                and (.trace[0].module | type == "string" and length > 0)
+                and ((.trace | length) == 1 or (.trace[0].function // "") != "")
+                and all(.trace[]; valid_frame)))
+            | map(select((.trace[0].function // "") != "")
+                | {id: .osv, module: .trace[0].module, version: (.trace[0].version // ""),
+                   summary: ($entries[.osv].summary // $entries[.osv].details)})
+            | select(all(.[]; .summary | type == "string")) | unique_by(.id, .module, .version)
+          ' "$report"); then
+            echo "::error::govulncheck did not produce a valid report"
+            exit 1
+          fi
+          # Annotate each finding and write the unique IDs to advisories.json
+          jq -r '
+            def escape: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+            .[] | "\(.id) \(.module) \(.version): \(.summary)" | "::error::" + escape
+          ' <<< "$findings"
+          jq -c 'map(.id) | unique' <<< "$findings" > advisories.json
+
+      # Upload before failing so the advisory list is still recorded on failure
+      - name: Upload advisory IDs
+        uses: actions/upload-artifact@v7
+        with:
+          name: advisories
+          path: advisories.json
+          if-no-files-found: error
+
+      - name: Fail on advisories
+        run: jq -e 'length == 0' advisories.json > /dev/null
+
+  updates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Check that go.mod and go.sum are tidy
+        run: go mod tidy -diff
+
+      - name: List dependency updates at least 3 days old
+        shell: bash # enables pipefail so pipeline failures stop the step
+        env:
+          GOPROXY: https://proxy.golang.org
+        run: |
+          modfile="$RUNNER_TEMP/updates.mod"
+          cp go.mod "$modfile"
+          if [[ -f go.sum ]]; then cp go.sum "$RUNNER_TEMP/updates.sum"; fi
+
+          # Record the version of every module in the graph
+          graph=$(go list -modfile="$modfile" -m -json all | jq -ces '
+            select(any(.[]; .Main)) | INDEX(.[] | select(.Version); .Path) | map_values(.Version)')
+
+          # A module's .info time is the commit time and can be backdated, so
+          # read first-seen times from the Go module index. Page forward by
+          # timestamp, verifying each page resumes at the cursor and advances.
+          start=$(date -u +%FT%T.%6NZ)
+          cutoff=$(date -u -d "$start 3 days ago" +%FT%T.%6NZ)
+          cursor=
+          page="$RUNNER_TEMP/index.jsonl"
+          scan_index() {
+            local end=$1 limit=2000 batch="$RUNNER_TEMP/index-batch.json" more
+            while true; do
+              curl -fsSL --retry 3 "https://index.golang.org/index?since=${cursor:-$cutoff}&limit=$limit" -o "$page"
+              jq -cs --argjson graph "$graph" --argjson limit "$limit" --arg cutoff "$cutoff" --arg cursor "$cursor" --arg end "$end" '
+                def stamp:
+                  (capture("\\A(?<second>[^.]+)(?:\\.(?<fraction>[0-9]{1,9}))?Z\\z")
+                    | select(.second + "Z" | . == (fromdateiso8601 | todateiso8601))
+                    | .second + ((.fraction // "") + "000000000")[:9]) // error("invalid index timestamp");
+                def valid_row: all(.Path, .Version, .Timestamp; type == "string" and length > 0);
+                if length > $limit or (all(.[]; valid_row) | not) then error("invalid Go module index page") end
+                | map(. + {time: (.Timestamp | stamp)})
+                | ($cutoff | stamp) as $first | ($end | stamp) as $stop
+                | (if $cursor == "" then $first else ($cursor | stamp) end) as $since
+                | if $cursor != "" and .[0].time != $since then error("missing Go module index cursor") end
+                | if (length > 0 and .[0].time < $since) or ([.[].time] | . != sort)
+                    or (length == $limit and last.time <= $since) then error("Go module index did not advance") end
+                | map(select(.time <= $stop))
+                | {cursor: (last.Timestamp // ""), more: (length == $limit), versions: [.[] |
+                    select(.time > $first and $graph[.Path] and $graph[.Path] != .Version) | "\(.Path)@\(.Version)"]}
+              ' "$page" > "$batch"
+              jq -r '.versions[]' "$batch"
+              cursor=$(jq -r '.cursor' "$batch")
+              more=$(jq -r '.more' "$batch")
+              [[ $more == true ]] || break
+            done
+          }
+
+          # Exclude graph module versions first seen in the last 3 days
+          recent="$RUNNER_TEMP/recent"
+          scan_index "$start" > "$recent"
+          while IFS= read -r version; do
+            go mod edit -modfile="$modfile" -exclude="$version"
+          done < "$recent"
+
+          # Resolve each external module's upgrade explicitly so lookup errors
+          # fail the job (unlike go list -m -u)
+          jq -r 'keys[] | select(startswith("github.com/dark-bio/") | not) | . + "@upgrade"' <<< "$graph" |
+            xargs -r go list -mod=mod -modfile="$modfile" -m -versions -json > "$RUNNER_TEMP/targets.json"
+
+          # Fail if a target appeared during resolution, then write the list.
+          # Older first-seen times are not fetched, so the published field uses
+          # the proxy's .info time, which can predate when the proxy saw it.
+          end=$(date -u +%FT%T.%6NZ)
+          scan_index "$end" > "$recent"
+          jq -es --argjson graph "$graph" --rawfile recent "$recent" '
+            ($recent | split("\n")) as $seen
+            | map(select(.Version != $graph[.Path]) | (.Path + "@" + .Version) as $target
+                | if ($seen | index($target)) != null then error($target + " appeared during resolution") end
+                | if (.Time | type) != "string" or .Time == "0001-01-01T00:00:00Z" then error("missing time for " + $target) end
+                | {ecosystem: "go", name: .Path, from: $graph[.Path], to: .Version, published: .Time})
+            | unique_by(.name, .from)
+          ' "$RUNNER_TEMP/targets.json" > "$RUNNER_TEMP/updates.json"
+          mv "$RUNNER_TEMP/updates.json" updates.json
+
+      - name: Upload update list
+        uses: actions/upload-artifact@v7
+        with:
+          name: updates
+          path: updates.json
+          if-no-files-found: error
+
+  tags:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history to check release tags against main
+
+      # Go modules publish as soon as a tag is pushed, so this check can only
+      # flag tags whose commit is not on main. Running it from main also catches
+      # tags pushed to older commits.
+      - name: Check that release tags are on main
+        run: |
+          git tag --list 'v*' > "$RUNNER_TEMP/tags"
+          status=0
+          while IFS= read -r tag; do
+            if ! git merge-base --is-ancestor "refs/tags/$tag" refs/remotes/origin/main; then
+              printf '::error::Tag %s is not on main\n' "$tag"
+              status=1
+            fi
+          done < "$RUNNER_TEMP/tags"
+          exit "$status"
 
   licenses:
     runs-on: ubuntu-latest
