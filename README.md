@@ -1,7 +1,7 @@
 # Post-Quantum Cryptography in Go
 
 [![](https://pkg.go.dev/badge/github.com/dark-bio/crypto-go.svg)](https://pkg.go.dev/github.com/dark-bio/crypto-go)
-[![](https://github.com/dark-bio/crypto-go/workflows/tests/badge.svg)](https://github.com/dark-bio/crypto-go/actions/workflows/ci.yml)
+[![](https://github.com/dark-bio/crypto-go/actions/workflows/tests.yml/badge.svg)](https://github.com/dark-bio/crypto-go/actions/workflows/tests.yml)
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](https://github.com/dark-bio/crypto-go/blob/main/LICENSE)
 
 This repository is parameter selection and lightweight wrapper around a number of Go cryptographic libraries. Its purpose isn't to implement primitives, rather to unify the API surface of existing libraries; limited to the tiny subset needed by the Dark Bio project.
