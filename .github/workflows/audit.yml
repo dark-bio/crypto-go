@@ -2,7 +2,8 @@ name: audit
 
 # Checks the dependencies for reachable vulnerabilities and their licenses
 # against the allowlist. It also lists the module updates that have been out
-# for at least 3 days, and flags release tags that are not on main.
+# for at least 3 days, new majors of direct dependencies included. It flags
+# release tags that are not on main.
 on:
   push:
     branches: [ "main" ]
@@ -92,7 +93,7 @@ jobs:
       - name: Check that go.mod and go.sum are tidy
         run: go mod tidy -diff
 
-      - name: List dependency updates at least 3 days old
+      - name: List the available module updates
         shell: bash # enables pipefail so pipeline failures stop the step
         env:
           GOPROXY: https://proxy.golang.org
@@ -101,9 +102,39 @@ jobs:
           cp go.mod "$modfile"
           if [[ -f go.sum ]]; then cp go.sum "$RUNNER_TEMP/updates.sum"; fi
 
-          # Record the version of every module in the graph
+          # Record the version of every module in the graph. A github.com/dark-bio
+          # module fails the step, since our own modules need their own rule.
           graph=$(go list -modfile="$modfile" -m -json all | jq -ces '
-            select(any(.[]; .Main)) | INDEX(.[] | select(.Version); .Path) | map_values(.Version)')
+            select(any(.[]; .Main)) | INDEX(.[] | select(.Version); .Path) | map_values(.Version)
+            | if any(keys[]; startswith("github.com/dark-bio/")) then error("unsupported Dark Bio dependency") end')
+
+          # Find the newest major path of each direct requirement, probing /v2,
+          # /v3 and on until the proxy has none. A path with another major
+          # convention, such as gopkg.in, fails the step.
+          direct=$(go mod edit -json | jq -r '.Require[]? | select(.Indirect | not) | .Path')
+          majors='{}'
+          for path in $direct; do
+            base=$path
+            major=1
+            if [[ $path == gopkg.in/* || $path =~ \.v[0-9]+$ ]]; then
+              echo "::error::Unsupported major path $path"
+              exit 1
+            elif [[ $path =~ ^(.+)/v([0-9]+)$ ]]; then
+              base=${BASH_REMATCH[1]}
+              major=${BASH_REMATCH[2]}
+            fi
+            escaped=$(jq -nr --arg path "$base" '$path | gsub("(?<c>[A-Z])"; "!" + (.c | ascii_downcase))')
+            while true; do
+              ((++major))
+              status=$(curl -sSL --retry 3 -o /dev/null -w '%{http_code}' "$GOPROXY/$escaped/v$major/@v/list")
+              case $status in
+                200) majors=$(jq -c --arg name "$path" --arg next "$base/v$major" '.[$name] = $next' <<< "$majors") ;;
+                404|410) break ;;
+                *) echo "::error::HTTP $status probing $base/v$major"; exit 1 ;;
+              esac
+            done
+          done
+          paths=$(jq -c --argjson graph "$graph" '$graph + INDEX(.[]; .)' <<< "$majors")
 
           # A module's .info time is the commit time and can be backdated, so
           # read first-seen times from the Go module index. Page forward by
@@ -116,7 +147,7 @@ jobs:
             local end=$1 limit=2000 batch="$RUNNER_TEMP/index-batch.json" more
             while true; do
               curl -fsSL --retry 3 "https://index.golang.org/index?since=${cursor:-$cutoff}&limit=$limit" -o "$page"
-              jq -cs --argjson graph "$graph" --argjson limit "$limit" --arg cutoff "$cutoff" --arg cursor "$cursor" --arg end "$end" '
+              jq -cs --argjson paths "$paths" --argjson limit "$limit" --arg cutoff "$cutoff" --arg cursor "$cursor" --arg end "$end" '
                 def stamp:
                   (capture("\\A(?<second>[^.]+)(?:\\.(?<fraction>[0-9]{1,9}))?Z\\z")
                     | select(.second + "Z" | . == (fromdateiso8601 | todateiso8601))
@@ -131,7 +162,7 @@ jobs:
                     or (length == $limit and last.time <= $since) then error("Go module index did not advance") end
                 | map(select(.time <= $stop))
                 | {cursor: (last.Timestamp // ""), more: (length == $limit), versions: [.[] |
-                    select(.time > $first and $graph[.Path] and $graph[.Path] != .Version) | "\(.Path)@\(.Version)"]}
+                    select(.time > $first and $paths[.Path]) | "\(.Path)@\(.Version)"]}
               ' "$page" > "$batch"
               jq -r '.versions[]' "$batch"
               cursor=$(jq -r '.cursor' "$batch")
@@ -143,14 +174,28 @@ jobs:
           # Exclude graph module versions first seen in the last 3 days
           recent="$RUNNER_TEMP/recent"
           scan_index "$start" > "$recent"
-          while IFS= read -r version; do
-            go mod edit -modfile="$modfile" -exclude="$version"
-          done < "$recent"
+          jq -Rr --argjson graph "$graph" 'split("@") as [$path, $version] | select($graph[$path] and $graph[$path] != $version)' "$recent" |
+            while IFS= read -r version; do
+              go mod edit -modfile="$modfile" -exclude="$version"
+            done
 
           # Resolve each external module's upgrade explicitly so lookup errors
           # fail the job (unlike go list -m -u)
-          jq -r 'keys[] | select(startswith("github.com/dark-bio/") | not) | . + "@upgrade"' <<< "$graph" |
+          jq -r 'keys[] | . + "@upgrade"' <<< "$graph" |
             xargs -r go list -mod=mod -modfile="$modfile" -m -versions -json > "$RUNNER_TEMP/targets.json"
+
+          # Pick the newest release of each new major path that the index first
+          # saw at least 3 days ago. Go lists versions in ascending order, and
+          # prereleases and pseudo-versions are skipped.
+          jq -r 'to_entries[] | "\(.key) \(.value)"' <<< "$majors" |
+            while read -r name path; do
+              target=$(go list -modfile="$modfile" -m -versions -json "$path" | jq -r --rawfile recent "$recent" '
+                .Path as $path | [.Versions[]? | select(contains("-") | not) | $path + "@" + .]
+                - ($recent | split("\n")) | last // empty')
+              if [[ -n $target ]]; then
+                go list -modfile="$modfile" -m -json "$target" | jq --arg name "$name" '. + {Name: $name}'
+              fi
+            done >> "$RUNNER_TEMP/targets.json"
 
           # Fail if a target appeared during resolution, then write the list.
           # Older first-seen times are not fetched, so the published field uses
@@ -159,11 +204,11 @@ jobs:
           scan_index "$end" > "$recent"
           jq -es --argjson graph "$graph" --rawfile recent "$recent" '
             ($recent | split("\n")) as $seen
-            | map(select(.Version != $graph[.Path]) | (.Path + "@" + .Version) as $target
+            | map((.Name // .Path) as $name | select(.Version != $graph[$name]) | (.Path + "@" + .Version) as $target
                 | if ($seen | index($target)) != null then error($target + " appeared during resolution") end
                 | if (.Time | type) != "string" or .Time == "0001-01-01T00:00:00Z" then error("missing time for " + $target) end
-                | {ecosystem: "go", name: .Path, from: $graph[.Path], to: .Version, published: .Time})
-            | unique_by(.name, .from)
+                | {ecosystem: "go", name: $name, from: $graph[$name], to: .Version, published: .Time})
+            | unique_by(.name, .from, .to)
           ' "$RUNNER_TEMP/targets.json" > "$RUNNER_TEMP/updates.json"
           mv "$RUNNER_TEMP/updates.json" updates.json
 
